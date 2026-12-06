@@ -4,14 +4,14 @@
 
 ## What problem does it solve?
 
-Clinical histories arrive as free text, PDFs or spreadsheets. Findings can be vague, explicitly absent, or attributed to a relative. A gene list built from those notes can also get large quickly, especially when a gene matches different findings through different diseases. Kash-Gen makes those decisions visible and reviewable from the original wording through the final shortlist.
+For big data produced from whole exome WES and Whole Genome Sequencing, clinical data and patients histories arrive as free text, PDFs or spreadsheets. Findings relative HPO terms to match with clinical finding can be vague, explicitly absent, or attributed to a relative small subsets among many clinical data. A gene list built from those notes can also get large quickly, especially when a gene matches different findings through different diseases. Kash-Gen makes those decisions visible and reviewable from the original wording through the final shortlist.
 
 The skill is designed for **rare-disease researchers, clinical genomics and variant curation teams working under clinician review, bioinformaticians building reproducible workflows, and educators teaching phenotype-driven interpretation**. Use it to prepare and review evidence, teach the workflow, or test a variant-screening process.
 
 ## How Kash-Gen works
 
 1. **Extract findings and preserve context.** Read pasted text, TXT, PDF or XLSX. Keep the quoted evidence, its location when available, who it refers to, whether the finding is present or absent, and any stated timing.
-2. **Verify and clarify.** Look up approved public vocabulary terms in Monarch or OLS4. Show verified findings first. For ambiguous wording, ask a focused question and wait for the user to confirm the revised sentence before looking it up. Keep unresolved findings in the review.
+2. **Verify and clarify.** Look up approved public vocabulary terms in HPO web site, Monarch or OLS4. Show verified findings first. For ambiguous wording, ask a focused question and wait for the user to confirm the revised sentence before looking it up. Keep unresolved findings in the review.
 3. **Export structured phenotypes.** Produce a review with provenance and a GA4GH v2 Phenopacket fragment. A confirmed present feature appears as present; an explicitly assessed absent feature can be marked `excluded: true`. Remove ambiguity about subject and assertion before export.
 4. **Build and confirm a gene list.** Use the selected positive HPO codes with a pinned HPO association release. Show the full union and its gene–disease–phenotype links. The user can approve the full list or choose a custom panel.
 5. **Screen the approved sample.** Verify reference build and allele-specific VEP coverage, run Clinical Variant Reporter and its self-audit, then order eligible variants for review. Track the evidence and the earliest check that set each call aside.
