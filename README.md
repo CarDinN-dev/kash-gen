@@ -32,7 +32,7 @@ The skill is designed for **rare-disease researchers, clinical genomics and vari
 | [Synthetic phenotype review](examples/synthetic_review.json) | An invented note with a present finding, an explicitly absent finding, and a vague caregiver observation. | HPO verification, negation, clarification, and Phenopacket export. |
 | [Pfeiffer VCF](examples/Pfeiffer.vcf.gz) | The public GRCh37 (`b37`) Exomiser training fixture, with one sample and a spiked training variant. It starts without VEP CSQ. | API annotation, reference and allele checks, custom-panel screening, Reporter self-audit and a provisional variant review. [Exomiser demo documentation](https://exomiser.readthedocs.io/en/latest/running.html) |
 
-### Demo 1 — Clarifying a phenotype
+### Skill 1 — Clarifying a phenotype
 
 The bundled synthetic demo was run on **6 December 2026**. It returned the following findings.
 
@@ -50,7 +50,7 @@ Run the synthetic demo from a compatible ClawBio checkout:
 uv run python clawbio.py run kash-gen --demo --output synthetic-phenotype-demo
 ```
 
-### Demo 2 — Screening the public Pfeiffer fixture
+### Skill 2 — Screening the public Pfeiffer fixture
 
 The walkthrough uses four publicly described features as an illustrative filter. These are **example HPO inputs for a training run**. [GeneReviews phenotype reference](https://www.ncbi.nlm.nih.gov/books/NBK1455/?report=classic)
 
