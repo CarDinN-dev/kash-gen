@@ -1,0 +1,31 @@
+diff --git a/skills/bio-orchestrator/orchestrator.py b/skills/bio-orchestrator/orchestrator.py
+index a5b69b99..5b7fac77 100644
+--- a/skills/bio-orchestrator/orchestrator.py
++++ b/skills/bio-orchestrator/orchestrator.py
+@@ -59,6 +59,14 @@ EXTENSION_MAP: dict[str, str] = {
+ }
+ 
+ KEYWORD_MAP: dict[str, str] = {
++    "kash-gen": "kash-gen",
++    "phenotype harmonizer": "kash-gen",
++    "extract phenotypes": "kash-gen",
++    "map to hpo": "kash-gen",
++    "hpo terms": "kash-gen",
++    "human phenotype ontology": "kash-gen",
++    "phenotype coding": "kash-gen",
++    "phenopacket fragment": "kash-gen",
+     "illumina connected analytics": "illumina-bridge",
+     "connected analytics": "illumina-bridge",
+     "sample sheet": "illumina-bridge",
+@@ -493,6 +501,11 @@ def detect_skill_with_hint_from_query(query: str) -> tuple[str | None, str]:
+         if keyword in query_lower and len(keyword) > best_len:
+             best_skill = skill
+             best_len = len(keyword)
++    if best_skill == "kash-gen":
++        return best_skill, (
++            "Use Kash-Gen's SKILL.md to handle clinical text and clarification in chat. "
++            "Pass only approved public vocabulary requests to the ClawBio runner."
++        )
+     if best_skill:
+         return best_skill, ""
+     return None, ""

@@ -1,0 +1,29 @@
+
+{
+  "synthetic": true,
+  "source_note": "The child had seizures. On assessment, the child had no fever. The caregiver says the child was breathing funny.",
+  "findings": [
+    {
+      "evidence": "had seizures",
+      "subject": "patient",
+      "status": "present",
+      "resolution": "matched",
+      "hpo": {"id": "HP:0001250", "label": "Seizure", "active": true, "version": "2026-09-01", "source": "synthetic input; live verification required"}
+    },
+    {
+      "evidence": "the child had no fever",
+      "subject": "patient",
+      "status": "absent",
+      "resolution": "matched",
+      "hpo": {"id": "HP:0001945", "label": "Fever", "active": true, "version": "2026-09-01", "source": "synthetic input; live verification required"}
+    },
+    {
+      "evidence": "breathing funny",
+      "subject": "patient",
+      "status": "present",
+      "resolution": "unresolved",
+      "hpo": null,
+      "review_reason": "The observer did not specify breathing rate, effort, or sound."
+    }
+  ]
+}

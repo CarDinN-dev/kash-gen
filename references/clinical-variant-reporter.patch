@@ -1,0 +1,597 @@
+diff --git a/skills/clinical-variant-reporter/SKILL.md b/skills/clinical-variant-reporter/SKILL.md
+index 60976eba..7a4d72a6 100644
+--- a/skills/clinical-variant-reporter/SKILL.md
++++ b/skills/clinical-variant-reporter/SKILL.md
+@@ -123,6 +123,14 @@ python clawbio.py run acmg --input <file> --output <dir>
+ python clawbio.py run acmg --demo
+ ```
+ 
++## Local Kash-Gen handoff
++
++When chained from Kash-Gen, use its local Reporter entry point with the explicitly approved gene list and sample. The Reporter reuses a usable VEP CSQ VCF or invokes a configured local Ensembl VEP executable using the matching reference assembly, versioned public cache and FASTA. Its local route preserves input alleles and sample calls, reviews the selected panel, and creates the usual report and evidence artifacts. Apply the Reporter self-audit. Evidence from a local VCF alone remains pending for disease-specific ACMG criteria. Secondary findings in this mode are gene flags within the approved panel. Kash-Gen applies its tiers after the Reporter succeeds.
++
++Check that each PASS allele carried by the approved sample has assignable CSQ before proceeding. Hold the run on conflicting assembly declarations or primary contig lengths, duplicate CSQ entries, invalid reference bases, or unsupported sequence coordinates. Treat explicit malformed or zero-total AD as a self-audit failure. For new annotations, check the pinned VEP release, explicit allele numbers for all eligible carried alternatives, and identical source call records and sample genotypes. Accept a reannotated copy only after those checks.
++
++Use the live REST path for expressly authorized public data only. For private data, use the local handoff with current public reference resources in an approved runtime.
++
+ ## Demo
+ 
+ To verify the skill works:
+diff --git a/skills/clinical-variant-reporter/clinical_variant_reporter.py b/skills/clinical-variant-reporter/clinical_variant_reporter.py
+index e784adef..900001e3 100644
+--- a/skills/clinical-variant-reporter/clinical_variant_reporter.py
++++ b/skills/clinical-variant-reporter/clinical_variant_reporter.py
+@@ -14,14 +14,20 @@ Usage:
+ from __future__ import annotations
+ 
+ import argparse
++from collections import defaultdict
+ import csv
++import gzip
++import hashlib
+ import json
+ import shlex
++import re
++import subprocess
+ import sys
+ import time
+ from dataclasses import asdict, dataclass
+ from datetime import datetime, timezone
+ from pathlib import Path
++from tempfile import TemporaryDirectory
+ 
+ SCRIPT_DIR = Path(__file__).resolve().parent
+ PROJECT_ROOT = SCRIPT_DIR.parents[1]
+@@ -35,7 +41,7 @@ from acmg_engine import (
+     VariantEvidence,
+     classify_variant,
+ )
+-from self_audit import ABSTAIN_LABEL, audit_classified, expected_from_record
++from self_audit import ABSTAIN_LABEL, AuditViolation, audit_classified, expected_from_record
+ 
+ DISCLAIMER = (
+     "ClawBio is a research and educational tool. It is not a medical device "
+@@ -80,6 +86,7 @@ class VcfRecord:
+     genotype: str | None = None
+     sample: dict[str, str] | None = None  # FORMAT key -> value for the first sample (GT, AD, DP, ...)
+     alt_index: int = 1  # 1-based index of this ALT among the record's ALT alleles
++    alt_count: int | None = None
+ 
+ 
+ def parse_vcf(path: Path) -> list[VcfRecord]:
+@@ -114,7 +121,8 @@ def parse_vcf(path: Path) -> list[VcfRecord]:
+                 genotype = fields[9].split(":")[0]
+                 sample = dict(zip(fields[8].split(":"), fields[9].split(":")))
+ 
+-            for alt_idx, alt_allele in enumerate(fields[4].split(","), start=1):
++            alts = fields[4].split(",")
++            for alt_idx, alt_allele in enumerate(alts, start=1):
+                 records.append(VcfRecord(
+                     chrom=fields[0],
+                     pos=int(fields[1]),
+@@ -127,6 +135,7 @@ def parse_vcf(path: Path) -> list[VcfRecord]:
+                     genotype=genotype,
+                     sample=sample,
+                     alt_index=alt_idx,
++                    alt_count=len(alts),
+                 ))
+ 
+     return records
+@@ -479,6 +488,335 @@ def run_classification(
+     return classified, source_versions
+ 
+ 
++def _open_vcf_local(path: Path):
++    return (gzip.open if path.suffix.lower() == ".gz" else open)(path, "rt", encoding="utf-8")
++
++
++def vep_allele(ref, alt):
++    """VEP trims bases shared by REF and ALT."""
++    while ref and alt and ref[0] == alt[0]:
++        ref, alt = ref[1:], alt[1:]
++    while ref and alt and ref[-1] == alt[-1]:
++        ref, alt = ref[:-1], alt[:-1]
++    return alt or "-"
++
++
++def allele_index(annotation, alleles, aliases):
++    label = annotation.get("Allele")
++    numbers = aliases.get(label, [])
++    number = annotation.get("ALLELE_NUM")
++    if number and number != ".":
++        if not number.isascii() or not number.isdecimal() or len(number) > 9:
++            return None
++        index = int(number)
++        if 1 <= index <= len(alleles) and (not label or label == "." or index in numbers):
++            return index
++        return None
++    return numbers[0] if len(numbers) == 1 else None
++
++
++def allele_aliases(ref, alts):
++    aliases = defaultdict(list)
++    for index, alt in enumerate(alts, 1):
++        for alias in {alt, vep_allele(ref, alt)}:
++            aliases[alias].append(index)
++    return aliases
++
++
++# Primary chromosome lengths from UCSC hg19/hg38 chrom.sizes (1-22, X, Y).
++_PRIMARY_LENGTHS = {
++    "GRCh37": (249250621, 243199373, 198022430, 191154276, 180915260, 171115067,
++               159138663, 146364022, 141213431, 135534747, 135006516, 133851895,
++               115169878, 107349540, 102531392, 90354753, 81195210, 78077248,
++               59128983, 63025520, 48129895, 51304566, 155270560, 59373566),
++    "GRCh38": (248956422, 242193529, 198295559, 190214555, 181538259, 170805979,
++               159345973, 145138636, 138394717, 133797422, 135086622, 133275309,
++               114364328, 107043718, 101991189, 90338345, 83257441, 80373285,
++               58617616, 64444167, 46709983, 50818468, 156040895, 57227415),
++}
++
++
++_PRIMARY_CONTIGS = tuple(map(str, range(1, 23))) + ("X", "Y")
++_CONTIG_FIELDS = re.compile(r'(?:<|,)\s*(ID|assembly|length)=([^,>]+)')
++_CSQ_INFO = re.compile(r"(?:^|;)CSQ(?:=([^;]*)|(?=;|$))")
++_VCF_REFERENCE = re.compile(r"[ACGTNacgtn]+")
++
++
++def csq_value(info):
++    entries = _CSQ_INFO.finditer(info)
++    match = next(entries, None)
++    if next(entries, None):
++        raise ValueError("The VCF record has duplicate CSQ entries in INFO.")
++    if match is None:
++        return ""
++    if match[1] is None:
++        raise ValueError("The VCF record has a CSQ key without a value.")
++    return match[1]
++
++
++def sequence_position(chrom, value, ref, contig_lengths):
++    if not (chrom and _VCF_REFERENCE.fullmatch(ref) and value.isascii() and value.isdecimal() and len(value) <= 10):
++        raise ValueError("A VCF record has an invalid sequence position or reference allele.")
++    pos = int(value)
++    if pos < 1:
++        raise ValueError("The germline sequence workflow requires a positive VCF position.")
++    length = contig_lengths.get(chrom)
++    if length is not None and pos + len(ref) - 1 > length:
++        raise ValueError("The VCF sequence record extends beyond its reference contig.")
++    return pos
++
++
++def _assembly_hints(line):
++    if line.startswith("##contig="):
++        fields = {key: value.strip(' " ') for key, value in _CONTIG_FIELDS.findall(line)}
++        chrom = fields.get("ID", "").removeprefix("chr")
++        names = fields.get("assembly", "")
++    else:
++        chrom, fields = "", {}
++        names = line.split("=", 1)[1]
++    hints = set()
++    for token in re.findall(r"(?i)(grch3[78]|hg(?:19|38)|GCF_000001405\.(?:25|38))", names):
++        hints.add("GRCh38" if token.lower() in {"grch38", "hg38", "gcf_000001405.38"} else "GRCh37")
++    if chrom in _PRIMARY_CONTIGS and "length" in fields:
++        length = fields["length"].strip('"')
++        matches = {build for build, lengths in _PRIMARY_LENGTHS.items()
++                   if str(lengths[_PRIMARY_CONTIGS.index(chrom)]) == length}
++        if not matches:
++            raise ValueError("The primary contig length does not match GRCh37 or GRCh38.")
++        hints.update(matches)
++    return hints
++
++
++def local_contig_lengths(header_lines, assembly=None):
++    hints, declared = set(), {}
++    for line in header_lines:
++        hints.update(_assembly_hints(line))
++        if not line.startswith("##contig="):
++            continue
++        fields = {key: value.strip(' " ') for key, value in _CONTIG_FIELDS.findall(line)}
++        if "ID" in fields and "length" in fields:
++            length = fields["length"]
++            if not (length.isascii() and length.isdecimal() and len(length) <= 10 and int(length) > 0):
++                raise ValueError("The VCF has an invalid contig length.")
++            count = int(length)
++            if declared.setdefault(fields["ID"], count) != count:
++                raise ValueError("The VCF declares conflicting lengths for a contig.")
++    build = assembly or (next(iter(hints)) if len(hints) == 1 else None)
++    primary = {name: length for name, length in zip(_PRIMARY_CONTIGS, _PRIMARY_LENGTHS.get(build, ()))}
++    return hints, {**primary, **{f"chr{name}": length for name, length in primary.items()}, **declared}
++
++
++def _local_csq_coverage(stream, csq, columns, sample, contig_lengths, *, numbered=False):
++    if sample is not None and columns[9:].count(sample) != 1:
++        raise ValueError("The approved sample must be present exactly once in the VCF.")
++    sample_indices = [columns.index(sample, 9)] if sample is not None else range(9, len(columns))
++    usable = (len(set(csq)) == len(csq) and "Consequence" in csq and
++              bool({"SYMBOL", "Gene"} & set(csq)) and bool({"Allele", "ALLELE_NUM"} & set(csq)))
++    checked = missing = 0
++    for line in stream:
++        if not line.strip() or line.startswith("#"):
++            continue
++        fields = line.rstrip("\r\n").split("\t")
++        if len(fields) != len(columns):
++            raise ValueError("A VCF record is missing columns declared in its header.")
++        sequence_position(fields[0], fields[1], fields[3], contig_lengths)
++        value = csq_value(fields[7])
++        if fields[6] != "PASS" or fields[4] == ".":
++            continue
++        ref, alts = fields[3], fields[4].split(",")
++        carried = set(range(1, len(alts) + 1)) if len(columns) < 10 else set()
++        if len(columns) >= 10 and "GT" in fields[8].split(":"):
++            gt_index = fields[8].split(":").index("GT")
++            for index in sample_indices:
++                values = fields[index].split(":")
++                if gt_index >= len(values) or not re.fullmatch(r"[0-9]{1,9}(?:[/|][0-9]{1,9})*", values[gt_index]):
++                    continue
++                genotypes = set(map(int, re.split(r"[/|]", values[gt_index])))
++                if max(genotypes) <= len(alts):
++                    carried.update(genotypes - {0})
++        # Placeholder alleles are not sequence variants that a VEP transcript can describe.
++        carried = {index for index in carried if alts[index - 1] not in {"*", "<NON_REF>", "<*>"}}
++        if not carried:
++            continue
++        checked += len(carried)
++        covered = set()
++        if usable and value not in ("", "."):
++            aliases = allele_aliases(ref, alts)
++            for annotation in value.split(","):
++                row = dict(zip(csq, annotation.split("|")))
++                if row.get("Consequence") not in (None, "", ".") and (
++                    not numbered or row.get("ALLELE_NUM") not in (None, "", ".")
++                ):
++                    covered.add(allele_index(row, alts, aliases))
++        missing += len(carried - covered)
++    return usable and not missing, {"carried_alleles_checked": checked, "carried_alleles_without_csq": missing}
++
++
++def _inspect_local_vcf(path: Path, sample, assembly=None, *, numbered=False):
++    csq, header_lines, versions = [], [], {}
++    seen_csq = False
++    with _open_vcf_local(path) as stream:
++        for line in stream:
++            if line.startswith(("##reference=", "##assembly=", "##VEP=", "##contig=")):
++                header_lines.append(line)
++                if line.startswith("##VEP="):
++                    if match := re.match(r'##VEP="?v?([0-9]+(?:\.[0-9]+)*)(?=["\s]|$)', line):
++                        version = match[1]
++                        if versions.setdefault("vep", version) != version:
++                            raise ValueError("The VCF contains conflicting VEP release headers.")
++                    for key in ("ClinVar", "dbSNP", "OMIM", "gnomADe", "gnomADg"):
++                        match = re.search(fr'\b{key}="?([^\s"]+)', line, flags=re.IGNORECASE)
++                        if match:
++                            versions[key.lower()] = match.group(1)
++            elif line.startswith("##INFO=<ID=CSQ,"):
++                if seen_csq:
++                    raise ValueError("The VCF header has duplicate CSQ definitions.")
++                seen_csq = True
++                match = re.search(r'Format:\s*([^"]+)"', line)
++                if match:
++                    csq = match[1].strip().split("|")
++            elif line.startswith("#CHROM\t"):
++                columns = line.rstrip("\r\n").split("\t")
++                if columns[:8] != ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]:
++                    raise ValueError("The VCF header is invalid.")
++                assemblies, lengths = local_contig_lengths(header_lines, assembly)
++                if len(assemblies) > 1 or (assembly and assemblies and assembly not in assemblies):
++                    raise ValueError("The stated reference assembly conflicts with the VCF header.")
++                if numbered and "ALLELE_NUM" not in csq:
++                    raise ValueError("Reannotation must contain the VEP ALLELE_NUM field.")
++                usable, coverage = _local_csq_coverage(stream, csq, columns, sample, lengths, numbered=numbered)
++                return usable, assemblies, versions, coverage
++    raise ValueError("The VCF header is missing.")
++
++
++def _vcf_call_digest(path: Path) -> str:
++    """Protect the source coordinates, alleles, filters and sample calls across annotation."""
++    digest = hashlib.sha256()
++    with _open_vcf_local(path) as stream:
++        for line in stream:
++            if line.startswith("#CHROM"):
++                digest.update(line.rstrip("\r\n").encode("utf-8") + b"\n")
++            elif line.strip() and not line.startswith("#"):
++                fields = line.rstrip("\r\n").split("\t")
++                if len(fields) < 8:
++                    raise ValueError("The VCF contains a malformed variant record.")
++                digest.update("\t".join(fields[:7] + fields[8:]).encode("utf-8") + b"\n")
++    return digest.hexdigest()
++
++
++def _verify_reannotation(source, annotated, *, sample, assembly, release, mode):
++    if not release or release < 1:
++        raise ValueError("Specify the pinned VEP release used for reannotation.")
++    with annotated.open("rb") as file:
++        file_digest = hashlib.file_digest(file, "sha256").hexdigest()
++    usable, _, versions, coverage = _inspect_local_vcf(annotated, sample, assembly, numbered=True)
++    if versions.get("vep", "").split(".")[0] != str(release):
++        raise ValueError("The reannotated VCF does not report the pinned VEP release.")
++    if not usable:
++        missing = coverage["carried_alleles_without_csq"]
++        raise ValueError(f"Reannotation lacks usable CSQ. {missing} carried allele(s) lack numbered assignments.")
++    source_calls = _vcf_call_digest(source)
++    if source_calls != _vcf_call_digest(annotated):
++        raise ValueError("Reannotation did not preserve the approved variant records and sample calls.")
++    return {"mode": mode, "assembly": assembly, "cache_release": release, "source_versions": versions,
++            "csq_coverage": coverage, "source_calls_sha256": source_calls, "annotated_vcf_sha256": file_digest}
++
++
++def prepare_local_vcf(vcf: Path, output_dir: Path, *, sample=None, assembly=None, vep=None, cache=None,
++                      fasta=None, release=None, reannotated_vcf=None):
++    usable, assemblies, versions, coverage = _inspect_local_vcf(vcf, sample, assembly)
++    assembly = assembly or next(iter(assemblies), None)
++    if not assembly:
++        raise ValueError("Confirm the VCF reference assembly (GRCh37 or GRCh38) before annotation or review.")
++    if reannotated_vcf is not None:
++        return reannotated_vcf, _verify_reannotation(vcf, reannotated_vcf, sample=sample, assembly=assembly,
++                                                     release=release, mode="verified_reannotation")
++    if usable:
++        return vcf, {"mode": "existing_vep", "assembly": assembly, "source_versions": versions, "csq_coverage": coverage}
++    if not (vep and cache and cache.is_dir() and fasta and fasta.is_file() and release and release > 0):
++        missing = coverage["carried_alleles_without_csq"]
++        detail = f"{missing} carried allele(s) lack usable CSQ. " if missing else ""
++        raise ValueError(f"Annotation is pending. {detail}Configure local VEP, a matching public cache and FASTA, "
++                         "and the cache release, or supply a numbered reannotated copy from a pinned VEP release.")
++    output_dir.mkdir(parents=True, exist_ok=True)
++    compressed = vcf.suffix.lower() == ".gz"
++    output = output_dir / ("annotated.vcf.gz" if compressed else "annotated.vcf")
++    with TemporaryDirectory(prefix="vep-", dir=output_dir) as temporary:
++        pending = Path(temporary) / output.name
++        command = [
++            str(vep), "--offline", "--cache", "--dir_cache", str(cache.resolve()), "--cache_version", str(release),
++            "--species", "homo_sapiens", "--assembly", assembly, "--fasta", str(fasta.resolve()),
++            "--input_file", str(vcf.resolve()), "--output_file", str(pending), "--format", "vcf", "--vcf",
++            "--check_ref", "--hgvs", "--symbol", "--canonical", "--allele_number", "--check_existing", "--af",
++            "--af_gnomade", "--af_gnomadg", "--max_af", "--gene_phenotype", "--pubmed",
++        ]
++        if assembly == "GRCh38":
++            command.append("--mane")
++        if compressed:
++            command.extend(("--compress_output", "gzip"))
++        try:
++            subprocess.run(command, check=True)
++        except (OSError, subprocess.CalledProcessError) as exc:
++            raise ValueError("Local VEP failed. Check its executable, cache release, reference FASTA, and assembly.") from exc
++        details = _verify_reannotation(vcf, pending, sample=sample, assembly=assembly,
++                                       release=release, mode="local_vep")
++        pending.rename(output)
++    return output, details
++
++
++def classify_local_call(item, call):
++    record = VcfRecord(item["chrom"], item["pos"], item["vcf_id"], item["ref"], item["alt"],
++                       call.get("qual", "."), item["filter"], call["info"], item.get("genotype"),
++                       call["sample"], call["alt_index"], call.get("alt_count"))
++    frequencies = item["frequency_fields"]
++    overall = [value for key in ("gnomADe_AF", "gnomADg_AF", "gnomAD_AF") for value in frequencies.get(key, [])]
++    population = [value for key, values in frequencies.items() if key.startswith("gnomAD")
++                  and key not in ("gnomADe_AF", "gnomADg_AF", "gnomAD_AF") for value in values]
++    consequences = set((item["consequence"] or "").split("&"))
++    evidence = VariantEvidence(
++        chrom=record.chrom, pos=record.pos, ref=record.ref, alt=record.alt,
++        rsid=record.id if record.id.startswith("rs") else "",
++        gene=item["gene"], consequence=item["consequence"] or "", impact=item.get("impact") or "",
++        hgvsc=item.get("hgvsc") or "", hgvsp=item.get("hgvsp") or "", transcript=item.get("transcript") or "",
++        clinvar_significance=item["clin_sig"], gnomad_af=max(overall, default=None),
++        gnomad_af_popmax=max(population, default=None),
++        sift_prediction=(item.get("sift") or "").split("(")[0],
++        polyphen_prediction=(item.get("polyphen") or "").split("(")[0],
++        is_lof=bool(consequences & {"stop_gained", "frameshift_variant", "splice_acceptor_variant", "splice_donor_variant", "start_lost"}),
++        is_missense="missense_variant" in consequences, is_synonymous="synonymous_variant" in consequences,
++        is_inframe_indel=bool(consequences & {"inframe_insertion", "inframe_deletion"}),
++    )
++    result = classify_variant(evidence)
++    audit = audit_classified(result, expected_from_record(record), record=record)
++    result.audit_violations = audit.violations
++    result.classification = ABSTAIN_LABEL
++    # VEP annotations alone cannot establish disease-specific mechanism, allele
++    # coverage, a validated predictor, or independently reviewed ClinVar evidence.
++    for criterion in result.criteria:
++        if criterion.triggered:
++            criterion.triggered = False
++            criterion.detail = "Withheld pending independent, disease-specific evidence."
++    return result
++
++
++def run_local_review(calls, output_dir, annotated, annotation, replay_command, genes):
++    classified = []
++    failures = {}
++    for row in calls:
++        item = row["item"]
++        variant = classify_local_call(item, row["call"])
++        classified.append(variant)
++        if variant.audit_violations:
++            key = (item["chrom"], item["pos"], item["ref"], item["alt"], item["gene"])
++            failures[key] = sorted(set(failures.get(key, [])) | {violation.code for violation in variant.audit_violations})
++    source_versions = {**annotation["source_versions"], "local_annotation": annotation["mode"]}
++    generate_report(
++        classified, output_dir, assembly=annotation["assembly"], input_path=str(annotated),
++        source_versions=source_versions, genes=",".join(genes), replay_command=replay_command,
++    )
++    return failures
++
++
+ # ---------------------------------------------------------------------------
+ # Report generation
+ # ---------------------------------------------------------------------------
+@@ -512,6 +850,11 @@ def _data_source_versions_for_report(
+             "gnomAD": f"{GNOMAD_VERSION_LABEL} (demo cache)",
+         }
+ 
++    if source_versions and source_versions.get("local_annotation"):
++        return {"ClinVar": source_versions.get("clinvar") or "Unavailable in VCF header",
++                "gnomAD": ", ".join(filter(None, (source_versions.get("gnomade"), source_versions.get("gnomadg"))))
++                or "Unavailable in VCF header", "local_annotation": source_versions["local_annotation"]}
++
+     gnomad_label = f"{GNOMAD_VERSION_LABEL} (hardcoded; Ensembl serves no gnomAD version endpoint)"
+ 
+     if source_versions is None:
+@@ -558,6 +901,10 @@ def _structured_data_source_versions(
+     if source_versions is None:
+         return {"clinvar": None, "dbsnp": None, "omim": None, "gnomad": None}
+     sv = source_versions
++    if sv.get("local_annotation"):
++        return {"clinvar": sv.get("clinvar"), "dbsnp": sv.get("dbsnp"), "omim": sv.get("omim"),
++                "gnomad": ", ".join(filter(None, (sv.get("gnomade"), sv.get("gnomadg")))) or None,
++                "local_annotation": sv["local_annotation"]}
+     return {
+         "clinvar": sv.get("clinvar"),
+         "dbsnp": sv.get("dbsnp"),
+@@ -574,6 +921,7 @@ def generate_report(
+     input_path: str = "demo",
+     source_versions: dict[str, str] | None = None,
+     genes: str | None = None,
++    replay_command: str | None = None,
+ ) -> None:
+     """Generate all output files: report.md, result.json, tables/, figures/, reproducibility/.
+ 
+@@ -603,7 +951,7 @@ def generate_report(
+     _write_secondary_findings_table(sf_variants, output_dir)
+     _write_result_json(classified, counts, sf_variants, output_dir, timestamp, demo, assembly, structured_versions)
+     _write_classification_figure(counts, output_dir)
+-    _write_reproducibility(output_dir, demo, assembly, input_path, timestamp, structured_versions, genes)
++    _write_reproducibility(output_dir, demo, assembly, input_path, timestamp, structured_versions, genes, replay_command)
+ 
+ 
+ def _write_markdown_report(
+@@ -617,14 +965,18 @@ def _write_markdown_report(
+     input_path: str,
+     data_sources: dict[str, str],
+ ) -> None:
++    local = data_sources.get("local_annotation")
+     lines: list[str] = []
+     lines.append("# Clinical Variant Report — ACMG/AMP Classification")
+     lines.append("")
+     lines.append(f"**Generated**: {timestamp}")
+     lines.append(f"**Input**: {Path(input_path).name}")
+     lines.append(f"**Assembly**: {assembly}")
+-    lines.append(f"**Total variants classified**: {len(classified)}")
+-    lines.append(f"**Mode**: {'Demo (pre-cached evidence)' if demo else 'Live (VEP REST API)'}")
++    lines.append(f"**Variant–gene calls reviewed**: {len(classified)}" if local else f"**Total variants classified**: {len(classified)}")
++    mode = "Local VEP evidence review" if local else ("Demo (pre-cached evidence)" if demo else "Live (VEP REST API)")
++    lines.append(f"**Mode**: {mode}")
++    if local:
++        lines.append(f"**Abstained pending review**: {counts.get(ABSTAIN_LABEL, 0)}")
+     lines.append("")
+ 
+     lines.append("## Classification Summary")
+@@ -688,7 +1040,8 @@ def _write_markdown_report(
+     if sf_variants:
+         lines.append("## ACMG SF v3.2 Secondary Findings Screening")
+         lines.append("")
+-        lines.append(f"**{len(sf_variants)}** variant(s) found in ACMG SF v3.2 genes ({len(ACMG_SF_V32_GENES)} genes screened).")
++        scope = "within the approved gene list" if local else f"{len(ACMG_SF_V32_GENES)} genes screened"
++        lines.append(f"**{len(sf_variants)}** variant(s) found in ACMG SF v3.2 genes ({scope}).")
+         lines.append("")
+         lines.append("| Gene | Variant | Classification | Evidence Codes |")
+         lines.append("|------|---------|----------------|----------------|")
+@@ -699,13 +1052,18 @@ def _write_markdown_report(
+ 
+     lines.append("## Methodology")
+     lines.append("")
+-    lines.append("Variants were classified according to the ACMG/AMP 2015 standards and guidelines ")
+-    lines.append("(Richards et al., *Genet Med* 2015; PMID 25741868). Evidence was collected from Ensembl VEP ")
+-    lines.append("(consequence annotation, ClinVar, gnomAD colocated frequencies, SIFT, PolyPhen). ")
+-    lines.append("The ACMG combining rules were applied to assign one of five classifications: ")
+-    lines.append("Pathogenic, Likely Pathogenic, Uncertain Significance, Likely Benign, or Benign. ")
+-    lines.append("Secondary findings were screened against ACMG SF v3.2 (Miller et al., 2023; 81 genes).")
+-    lines.append("")
++    if local:
++        lines.append("The Reporter reviewed VEP annotations and audited allele identity, available sample read support, and evidence consistency.")
++        lines.append("Disease-specific ACMG/AMP criteria remain withheld until independently verified. Secondary-finding gene flags cover the approved gene list and require clinician review.")
++        lines.append("")
++    else:
++        lines.append("Variants were classified according to the ACMG/AMP 2015 standards and guidelines ")
++        lines.append("(Richards et al., *Genet Med* 2015; PMID 25741868). Evidence was collected from Ensembl VEP ")
++        lines.append("(consequence annotation, ClinVar, gnomAD colocated frequencies, SIFT, PolyPhen). ")
++        lines.append("The ACMG combining rules were applied to assign one of five classifications: ")
++        lines.append("Pathogenic, Likely Pathogenic, Uncertain Significance, Likely Benign, or Benign. ")
++        lines.append("Secondary findings were screened against ACMG SF v3.2 (Miller et al., 2023; 81 genes).")
++        lines.append("")
+     lines.append("### Criteria Not Automatically Assessed")
+     lines.append("")
+     lines.append("The following ACMG criteria require additional data (family studies, functional assays, etc.) ")
+@@ -727,7 +1085,7 @@ def _write_markdown_report(
+     lines.append("|--------|-------------------|")
+     lines.append(f"| ClinVar | {data_sources['ClinVar']} |")
+     lines.append(f"| gnomAD | {data_sources['gnomAD']} |")
+-    lines.append("| Ensembl VEP | REST API, assembly %s |" % assembly)
++    lines.append(f"| Ensembl VEP | {local or 'REST API'}, assembly {assembly} |")
+     lines.append("| ACMG SF list | v3.2 (Miller et al., 2023; 81 genes) |")
+     lines.append("")
+ 
+@@ -802,7 +1160,7 @@ def _write_result_json(
+         "sf_list": "ACMG SF v3.2 (Miller et al., 2023)",
+         "assembly": assembly,
+         "timestamp": timestamp,
+-        "mode": "demo" if demo else "live",
++        "mode": "local" if data_source_versions.get("local_annotation") else ("demo" if demo else "live"),
+         "data_source_versions": data_source_versions,
+         "total_variants": len(classified),
+         "classification_counts": counts,
+@@ -871,13 +1229,14 @@ def _write_reproducibility(
+     timestamp: str,
+     data_source_versions: dict[str, str | None],
+     genes: str | None = None,
++    replay_command: str | None = None,
+ ) -> None:
+     cmd = ["python", "skills/clinical-variant-reporter/clinical_variant_reporter.py"]
+     cmd += ["--demo"] if demo else ["--input", input_path]
+     cmd += ["--output", str(output_dir), "--assembly", assembly]
+     if genes:
+         cmd += ["--genes", genes]
+-    write_commands_sh(output_dir, shlex.join(cmd))
++    write_commands_sh(output_dir, replay_command or shlex.join(cmd))
+     write_environment_yml(
+         output_dir, "clawbio-clinical-variant-reporter", ["requests>=2.31", "matplotlib>=3.7"],
+     )
+@@ -886,7 +1245,8 @@ def _write_reproducibility(
+         "acmg_framework": "Richards et al. 2015 (PMID 25741868)",
+         "sf_list": "ACMG SF v3.2 (Miller et al. 2023)",
+         "sf_gene_count": len(ACMG_SF_V32_GENES),
+-        "annotation_backend": "demo_cache" if demo else f"Ensembl VEP REST ({assembly})",
++        "annotation_backend": data_source_versions.get("local_annotation") or
++                              ("demo_cache" if demo else f"Ensembl VEP REST ({assembly})"),
+         "data_source_versions": data_source_versions,
+         "generated": timestamp,
+     }
+diff --git a/skills/clinical-variant-reporter/self_audit.py b/skills/clinical-variant-reporter/self_audit.py
+index 44dcad8a..c2930eec 100644
+--- a/skills/clinical-variant-reporter/self_audit.py
++++ b/skills/clinical-variant-reporter/self_audit.py
+@@ -26,6 +26,7 @@ The invariants encode failure classes observed in practice:
+                         window are a classic misalignment artefact; classifying them
+                         as loss-of-function (PVS1) produces confident false positives.
+                         Only applied when the VCF carries AD.
++  INVALID_ALLELE_DEPTH — explicitly supplied AD is unusable for read-support assessment.
+   NO_GENOTYPE_CALL    — the sample's GT is a no-call (`./.`, `.`, `0/.`) or cannot be
+                         parsed. A variant the sample was not genotyped for cannot be
+                         reported as carried, whatever its classification. Judged
+@@ -71,18 +72,18 @@ def _allele_balance(record) -> AuditViolation | None:
+                               f"genotype {gt!r} is a no-call or cannot be parsed; the variant "
+                               f"cannot be reported as carried")
+     ad = sample.get("AD", "")
+-    if not ad or "." in ad:
+-        return None                      # without AD, read support is not judged (see SKILL.md)
+-    try:
+-        counts = [int(x) for x in ad.split(",")]
+-    except ValueError:
+-        return None
+     idx = getattr(record, "alt_index", 1)
+-    if idx >= len(counts) or idx not in alleles:
+-        return None
++    if ad in (None, "", ".") or idx not in alleles:
++        return None                      # unavailable AD, or an uncarried allele
++    parts = ad.split(",")
++    alt_count = getattr(record, "alt_count", None)
++    valid = (len(parts) > idx > 0 and (alt_count is None or len(parts) == alt_count + 1)
++             and all(re.fullmatch(r"[0-9]{1,10}", value) for value in parts))
++    counts = [int(value) for value in parts] if valid else []
+     total = sum(counts)
+-    if total <= 0:
+-        return None
++    if not total:
++        return AuditViolation("INVALID_ALLELE_DEPTH",
++                              "Reported AD needs one nonnegative count per allele and a positive total.")
+     alt_reads = counts[idx]
+     frac = alt_reads / total
+     het = len(set(alleles)) > 1
